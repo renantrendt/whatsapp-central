@@ -151,6 +151,9 @@ public class WidgetService extends RemoteViewsService {
             v.setInt(R.id.tab_notes, "setBackgroundResource", notesTab ? R.drawable.tab_on : R.drawable.tab_off);
             v.setOnClickFillInIntent(R.id.tab_inbox, new Intent().putExtra("tab", UnreadWidget.TAB_INBOX));
             v.setOnClickFillInIntent(R.id.tab_notes, new Intent().putExtra("tab", UnreadWidget.TAB_NOTES));
+            // A tap on the empty part of the tabs row keeps the current tab (it used to
+            // open the app, because the row had no action of its own).
+            v.setOnClickFillInIntent(R.id.tabs_row, new Intent().putExtra("tab", notesTab ? UnreadWidget.TAB_NOTES : UnreadWidget.TAB_INBOX));
             return v;
         }
 
