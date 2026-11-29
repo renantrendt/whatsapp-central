@@ -181,7 +181,7 @@ public class WidgetService extends RemoteViewsService {
             } else {
                 v.setViewVisibility(R.id.avatar, View.GONE);
             }
-            v.setOnClickFillInIntent(R.id.row, new Intent().putExtra("chat", it.key).putExtra("own", it.own));
+            v.setOnClickFillInIntent(R.id.row, new Intent().putExtra("chat", it.key).putExtra("own", it.own).putExtra("name", it.name));
             return v;
         }
 

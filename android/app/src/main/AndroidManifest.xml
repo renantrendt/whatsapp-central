@@ -71,6 +71,17 @@
             android:taskAffinity=""
             android:theme="@android:style/Theme.NoDisplay" />
 
+        <!-- Reads WhatsApp's notifications, only after the user allows it in Settings. -->
+        <service
+            android:name=".WaNotifications"
+            android:exported="true"
+            android:label="Whatsapp Central"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <service
             android:name=".WidgetService"
             android:exported="false"

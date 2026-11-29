@@ -38,6 +38,7 @@ if (process.env.WC_MOBILE) {
   process.on('unhandledRejection', (e) => console.error('[unhandled]', e))
 }
 import { openStore } from './store.js'
+import { importHistory, importMedia, savedMedia } from './import-history.js'
 import { createHub, previewOf } from './hub.js'
 import { startSync } from './sync.js'
 import { createDiag, noDiag, accountState } from './diag.js'
@@ -459,18 +460,39 @@ const server = http.createServer(async (req, res) => {
         why = String(e?.message || why).replace(/https?:\/\/\S+/g, '(url)')
         return null
       }))
-      if (!m) return json(res, 404, { error: why })
-      const headers = { 'content-type': m.mime, 'cache-control': 'private, max-age=86400' }
-      if (m.fileName) {
-        headers['content-disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(m.fileName)}`
+      // A file copied in by an import stays under the account id it was imported for,
+      // also when that account is not linked here or was linked again under a new id.
+      const saved = m || (await savedMedia(store, dataDir, arg('account'), arg('chat'), arg('id')))
+      if (!saved) return json(res, 404, { error: why })
+      const headers = { 'content-type': saved.mime, 'cache-control': 'private, max-age=86400' }
+      if (saved.fileName) {
+        headers['content-disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(saved.fileName)}`
       }
-      return sendFile(req, res, m.file, headers)
+      return sendFile(req, res, saved.file, headers)
     }
 
     if (req.method === 'GET' && p === '/api/avatar') {
       const file = accounts.get(arg('account'))?.avatarFile(arg('chat'))
       if (!file || !(await fsp.stat(file).catch(() => null))) return json(res, 404, {})
       return sendFile(req, res, file, { 'content-type': 'image/jpeg', 'cache-control': 'private, max-age=604800' })
+    }
+
+    // Old history copied in from a backup (see import-history.js).
+    if (req.method === 'POST' && p === '/api/import-history') {
+      try {
+        const body = JSON.parse((await readRaw(req, 32 * 1024 * 1024)).toString('utf8') || '{}')
+        return json(res, 200, importHistory(store, hub, body))
+      } catch (e) {
+        return json(res, 400, { error: String(e?.message || e).slice(0, 200) })
+      }
+    }
+    if (req.method === 'POST' && p === '/api/import-media') {
+      try {
+        const buffer = await readRaw(req, 64 * 1024 * 1024)
+        return json(res, 200, await importMedia(store, dataDir, { account: arg('account'), id: arg('id'), buffer }))
+      } catch (e) {
+        return json(res, 400, { error: String(e?.message || e).slice(0, 200) })
+      }
     }
 
     // Foto ou mensagem de voz: o corpo do pedido é o próprio arquivo.
