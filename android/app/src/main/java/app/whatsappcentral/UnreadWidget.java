@@ -132,6 +132,8 @@ public class UnreadWidget extends AppWidgetProvider {
     /** Uma conversa com mensagens não lidas. */
     static class Item {
         String key, account, id, name, text;
+        /** This account's own phone number, digits only ("" when not linked). */
+        String own = "";
         int unread;
         long avatar;
     }
@@ -151,13 +153,23 @@ public class UnreadWidget extends AppWidgetProvider {
             try (InputStream in = c.getInputStream()) {
                 body = new String(in.readAllBytes(), StandardCharsets.UTF_8);
             }
-            JSONArray chats = new JSONObject(body).getJSONArray("chats");
+            JSONObject state = new JSONObject(body);
+            // Own number of each account: a tap opens the chat in the official app for that number.
+            java.util.Map<String, String> own = new java.util.HashMap<>();
+            JSONArray accounts = state.optJSONArray("accounts");
+            for (int i = 0; accounts != null && i < accounts.length(); i++) {
+                JSONObject a = accounts.getJSONObject(i);
+                String me = a.isNull("me") ? "" : a.optString("me");
+                own.put(a.optString("id"), me.replaceAll("\\D", ""));
+            }
+            JSONArray chats = state.getJSONArray("chats");
             for (int i = 0; i < chats.length(); i++) {
                 JSONObject ch = chats.getJSONObject(i);
                 // Mostra as conversas mais recentes da caixa de entrada, lidas ou não.
                 if (ch.optBoolean("archived")) continue;
                 Item it = new Item();
                 it.account = ch.getString("account");
+                it.own = own.getOrDefault(it.account, "");
                 it.id = ch.getString("id");
                 it.key = it.account + "|" + it.id;
                 it.name = ch.optString("name");
