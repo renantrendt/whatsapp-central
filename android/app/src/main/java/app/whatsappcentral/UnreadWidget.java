@@ -166,7 +166,11 @@ public class UnreadWidget extends AppWidgetProvider {
             for (int i = 0; i < chats.length(); i++) {
                 JSONObject ch = chats.getJSONObject(i);
                 // Mostra as conversas mais recentes da caixa de entrada, lidas ou não.
-                if (ch.optBoolean("archived")) continue;
+                // Archived chats stay out, except one where you sent a message in the last
+                // 24 hours: sending does not take a chat out of WhatsApp's archive.
+                boolean sentRecently = ch.optBoolean("lastFromMe")
+                        && System.currentTimeMillis() / 1000 - ch.optLong("lastTs") < 24 * 3600;
+                if (ch.optBoolean("archived") && !sentRecently) continue;
                 Item it = new Item();
                 it.account = ch.getString("account");
                 it.own = own.getOrDefault(it.account, "");
