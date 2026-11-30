@@ -1007,8 +1007,7 @@ function notify(m) {
   if (Notification.permission !== 'granted') return
   const c = state.chats.get(`${m.account}|${m.chatId}`)
   const body = m.kind === 'text' ? m.text : c?.lastText || 'New message'
-  // silent: the banner shows without a sound.
-  const n = new Notification(c?.name || 'New message', { body, silent: true })
+  const n = new Notification(c?.name || 'New message', { body })
   n.onclick = () => {
     window.focus()
     openChat(`${m.account}|${m.chatId}`)
