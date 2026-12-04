@@ -247,9 +247,22 @@ public class NodeService extends Service {
             JSONArray chats = new JSONObject(body).getJSONArray("chats");
             for (int i = 0; i < chats.length(); i++) {
                 JSONObject ch = chats.getJSONObject(i);
-                chatNames.put(ch.getString("account") + "|" + ch.getString("id"), ch.getString("name"));
+                String key = ch.getString("account") + "|" + ch.getString("id");
+                chatNames.put(key, ch.getString("name"));
+                // Read while the event stream was down (or before the app restarted):
+                // its notice must still go away.
+                if (ch.optInt("unread", 1) == 0) clearNotice(key);
             }
         }
+    }
+
+    /**
+     * Removes a chat's notice. Always cancels: after the app restarts the notice can
+     * still be on screen while the in-memory list of lines is empty.
+     */
+    private void clearNotice(String chatKey) {
+        lines.remove(chatKey);
+        getSystemService(NotificationManager.class).cancel(chatKey.hashCode());
     }
 
     private void handle(JSONObject ev) throws Exception {
@@ -259,9 +272,7 @@ public class NodeService extends Service {
             String chatKey = ch.getString("account") + "|" + ch.getString("id");
             chatNames.put(chatKey, ch.getString("name"));
             // Nothing unread any more (read here or on another device): its notice goes away.
-            if (ch.optInt("unread", 1) == 0 && lines.remove(chatKey) != null) {
-                getSystemService(NotificationManager.class).cancel(chatKey.hashCode());
-            }
+            if (ch.optInt("unread", 1) == 0) clearNotice(chatKey);
             UnreadWidget.refreshSoon(this);
             return;
         }
