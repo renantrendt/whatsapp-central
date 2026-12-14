@@ -13,6 +13,11 @@ import makeWASocket, {
   downloadMediaMessage,
   assertMediaContent,
   jidNormalizedUser,
+  extractSyncdPatches,
+  decodeSyncdSnapshot,
+  decodePatches,
+  newLTHashState,
+  S_WHATSAPP_NET,
 } from 'baileys'
 import { parseContent, rawOf, fromRaw, toSeconds } from './parse.js'
 import { prettyNumber } from './hub.js'
@@ -110,6 +115,57 @@ const EXT = {
 const skipJid = (jid) =>
   !jid || jid === 'status@broadcast' || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')
 
+// Every chat's archive state as WhatsApp holds it now. WhatsApp keeps archive
+// marks in its synced settings, in the group named "regular_low". This asks for
+// the whole group: a full copy (snapshot) and the changes made after it. It only
+// reads; the library's own sync progress is left as it is.
+// Returns jid -> { archived, at }, where "at" is the time of the newest mark.
+async function readArchiveStates(sock) {
+  const getKey = async (keyId) => (await sock.authState.keys.get('app-state-sync-key', [keyId]))[keyId]
+  const found = new Map()
+  const take = (mutationMap) => {
+    for (const m of Object.values(mutationMap)) {
+      const [type, jid] = m.index || []
+      const action = m.syncAction?.value?.archiveChatAction
+      if (type !== 'archive' || !jid || !action) continue
+      const at = toSeconds(m.syncAction.value.timestamp)
+      const prev = found.get(jid)
+      if (!prev || at >= prev.at) found.set(jid, { archived: !!action.archived, at })
+    }
+  }
+  let state = null
+  // A long list of changes comes in parts; 50 parts is far more than one account needs.
+  for (let part = 0; part < 50; part++) {
+    const res = await sock.query({
+      tag: 'iq',
+      attrs: { to: S_WHATSAPP_NET, xmlns: 'w:sync:app:state', type: 'set' },
+      content: [{
+        tag: 'sync',
+        attrs: {},
+        content: [{
+          tag: 'collection',
+          attrs: { name: 'regular_low', version: String(state ? state.version : 0), return_snapshot: String(!state) },
+        }],
+      }],
+    })
+    const got = (await extractSyncdPatches(res, {})).regular_low
+    if (!got) break
+    if (got.snapshot) {
+      const r = await decodeSyncdSnapshot('regular_low', got.snapshot, getKey, undefined, false)
+      state = r.state
+      take(r.mutationMap)
+    }
+    if (!state) state = newLTHashState()
+    if (got.patches.length) {
+      const r = await decodePatches('regular_low', got.patches, state, getKey, {}, undefined, undefined, false)
+      state = r.state
+      take(r.mutationMap)
+    }
+    if (!got.hasMorePatches) break
+  }
+  return found
+}
+
 export class WaAccount {
   constructor({ id, dataDir, hub, store, onChange, diag }) {
     this.id = id
@@ -135,9 +191,15 @@ export class WaAccount {
     this.timer = null
     this.queue = Promise.resolve()
     this.lidCache = new Map()
+    // When each chat's archive state last changed: sent from here or received from WhatsApp.
+    this.archiveChangedAt = new Map() // chatId -> ms
+    // Archive changes this app sent whose echo from the library has not come back yet.
+    this.ownEchoes = new Map() // "chatId|archived" -> [ms]
+    this.archiveCheckedAt = 0
+    this.archiveTimer = null
 
     hub.setPusher(id, {
-      archive: (chatId, archived) => this.pushArchive(chatId, archived),
+      archive: (chatId, archived, opts) => this.pushArchive(chatId, archived, opts),
       read: (chatId, count) => this.pushRead(chatId, count),
     })
   }
@@ -375,6 +437,16 @@ export class WaAccount {
         this.groupsAt = Date.now()
         this.enqueue(() => this.loadGroupNames())
       }
+      // WhatsApp's archive marks: read again at most every 12 hours, 30 seconds
+      // after connecting, once the messages held while offline have arrived.
+      if (!this.archiveTimer && Date.now() - this.archiveCheckedAt > 12 * 3600 * 1000) {
+        this.archiveTimer = setTimeout(() => {
+          this.archiveTimer = null
+          if (sock !== this.sock || this.status !== 'open') return
+          this.archiveCheckedAt = Date.now()
+          this.checkArchive(sock)
+        }, 30000)
+      }
     }
     if (connection === 'close') {
       const code = lastDisconnect?.error?.output?.statusCode
@@ -492,7 +564,13 @@ export class WaAccount {
       if (skipJid(c.id)) continue
       const id = await this.canon(c.id, c.pnJid)
       const info = {}
-      if (typeof c.archived === 'boolean') info.archived = c.archived
+      // This app's own archive change, sent back by the library, is skipped: it
+      // is already here, and taken as a change made on the phone it would mark
+      // the chat's messages as seen.
+      if (typeof c.archived === 'boolean' && !this.takeEcho(id, c.archived)) {
+        info.archived = c.archived
+        this.archiveChangedAt.set(id, Date.now())
+      }
       // Contagem positiva é ignorada: quem conta as novas é o próprio app.
       if (c.unreadCount === 0) info.unread = 0
       if (typeof c.unreadCount === 'number' && c.unreadCount < 0) info.markedUnread = true
@@ -857,22 +935,128 @@ export class WaAccount {
     if (sent) this.enqueue(() => this.onMessage(sent, false))
   }
 
+  // Resolves to true when WhatsApp took the change. Resolves to false when the
+  // chat has no message WhatsApp can name it by (its newest message came from
+  // the iPhone import): such a change stays in this app only. Throws when the
+  // account is offline or WhatsApp refused the change.
   async pushArchive(chatId, archived) {
-    if (!this.sock || this.status !== 'open') return
+    // Recorded first: the archive check leaves alone a chat whose change may
+    // still be on its way (see applyArchiveMarks).
+    this.archiveChangedAt.set(chatId, Date.now())
+    if (!this.sock || this.status !== 'open') throw new Error('Account is offline.')
     const last = this.store.lastMessage(this.id, chatId)
-    if (!last?.raw) return
+    if (!last?.raw) return false
     const { key, messageTimestamp } = fromRaw(last.raw)
     const jid = this.jidFor(chatId)
     // Recorded with its result: this is the only change this app writes into
     // WhatsApp's own synced settings, and the time helps explain a later unlink.
     const kind = jid.endsWith('@g.us') ? 'group' : jid.endsWith('@lid') ? 'lid' : 'pn'
+    // The library sends a change it made back as an event; onChats skips that echo.
+    this.expectEcho(chatId, archived)
     try {
       await this.sock.chatModify({ archive: archived, lastMessages: [{ key, messageTimestamp }] }, jid)
+      this.archiveChangedAt.set(chatId, Date.now())
       this.diag.log(this.id, 'archive-push', { archived: !!archived, jid: kind, ok: true })
+      return true
     } catch (e) {
+      // A change WhatsApp did not take is not sent back.
+      this.takeEcho(chatId, archived)
       this.diag.log(this.id, 'archive-push', { archived: !!archived, jid: kind, ok: false, err: String(e?.message || e).slice(0, 80) })
       throw e
     }
+  }
+
+  expectEcho(chatId, archived) {
+    const key = `${chatId}|${!!archived}`
+    this.ownEchoes.set(key, [...(this.ownEchoes.get(key) || []), Date.now()])
+  }
+
+  // True (and the echo is used up) when this app sent this change in the last minute.
+  takeEcho(chatId, archived) {
+    const key = `${chatId}|${!!archived}`
+    const waiting = (this.ownEchoes.get(key) || []).filter((t) => Date.now() - t < 60000)
+    const hit = waiting.length > 0
+    if (hit) waiting.shift()
+    if (waiting.length) this.ownEchoes.set(key, waiting)
+    else this.ownEchoes.delete(key)
+    return hit
+  }
+
+  // WhatsApp's archive marks, read again now and then, so that a chat is
+  // archived here exactly when it is archived in WhatsApp. Changes made on the
+  // phone arrive as events (onChats); this repairs any this app missed.
+  async checkArchive(sock) {
+    const started = Date.now()
+    let states
+    try {
+      states = await readArchiveStates(sock)
+    } catch (e) {
+      // Try again at a reconnect about an hour from now.
+      this.archiveCheckedAt = Date.now() - 11 * 3600 * 1000
+      this.diag.log(this.id, 'archive-check', { ok: false, err: brief(e?.message) })
+      return
+    }
+    // Matched to this app's chat ids before joining the event queue: thousands
+    // of id lookups take seconds, and new messages wait while the queue is busy.
+    const marks = await this.archiveMarksById(states)
+    if (sock !== this.sock) {
+      // Reconnected while reading: the next try comes about an hour from now.
+      this.archiveCheckedAt = Date.now() - 11 * 3600 * 1000
+      return
+    }
+    const readMs = Date.now() - started
+    this.enqueue(() => this.applyArchiveMarks(marks, readMs))
+  }
+
+  // The newest mark of each chat, by this app's chat id: one chat can have
+  // marks under its phone number and under its other WhatsApp id (lid).
+  async archiveMarksById(states) {
+    const newest = new Map()
+    for (const [jid, s] of states) {
+      if (skipJid(jid)) continue
+      const id = await this.canon(jid)
+      const prev = newest.get(id)
+      if (!prev || s.at >= prev.at) newest.set(id, s)
+    }
+    return newest
+  }
+
+  applyArchiveMarks(marks, readMs) {
+    const started = Date.now()
+    const changes = []
+    let skipped = 0
+    for (const [id, s] of marks) {
+      const chat = this.store.getChat(this.id, id)
+      if (!chat || !!chat.archived === s.archived) continue
+      // Left as it is here:
+      // - a change sent, being sent or received in the last 5 minutes: the copy
+      //   read above may be older than it;
+      // - a chat whose newest message came from the iPhone import: this app
+      //   cannot change it in WhatsApp, so its state here may be the user's
+      //   own choice.
+      const recent = Date.now() - (this.archiveChangedAt.get(id) || 0) < 5 * 60 * 1000
+      if (recent || !this.store.lastMessage(this.id, id)?.raw) {
+        skipped++
+        continue
+      }
+      changes.push({ id, archived: s.archived })
+    }
+    if (changes.length) {
+      this.hub.quietly(() => {
+        for (const c of changes) this.hub.chatInfo(this.id, c.id, { archived: c.archived })
+      })
+    }
+    const counts = {
+      ok: true,
+      marks: marks.size,
+      archived: changes.filter((c) => c.archived).length,
+      unarchived: changes.filter((c) => !c.archived).length,
+      skipped,
+      readMs,
+      applyMs: Date.now() - started,
+    }
+    this.diag.log(this.id, 'archive-check', counts)
+    console.log(`[wa archive-check ${this.id}]`, JSON.stringify(counts))
   }
 
   async pushRead(chatId, count) {

@@ -108,7 +108,25 @@ export function createHub(store) {
   }
 
   // Ganchos que a conta real preenche para espelhar a mudança no WhatsApp.
+  // archive() resolves to true when WhatsApp took the change, to false when the
+  // chat cannot be changed in WhatsApp from here, and throws when the account is
+  // offline or WhatsApp refused it.
   const pushers = new Map() // account -> { archive(chatId, archived), read(chatId, count) }
+
+  // A new message took a chat out of the archive here: WhatsApp is told too. If
+  // WhatsApp does not take it, the chat goes back to the archive here, so this
+  // app never shows a chat as out of the archive while WhatsApp keeps it there.
+  function pushUnarchive(account, chatId) {
+    Promise.resolve(pushers.get(account)?.archive(chatId, false))
+      .then((ok) => ok !== false, () => false)
+      .then((ok) => {
+        if (ok) return
+        const chat = store.getChat(account, chatId)
+        if (!chat || chat.archived) return
+        store.patchChat(account, chatId, { archived: 1 })
+        chatChanged(account, chatId)
+      })
+  }
 
   const hub = {
     events,
@@ -152,10 +170,12 @@ export function createHub(store) {
       if (info.name) patch.name = info.name
       if (typeof info.archived === 'boolean') patch.archived = info.archived ? 1 : 0
       if (typeof info.unread === 'number') patch.unread = Math.max(0, info.unread)
-      // Archived or read on another device: the user has dealt with what is stored here.
-      if (info.archived === true || info.unread === 0) {
-        const cur = store.getChat(account, id)
-        patch.seen_ts = Math.max(cur.seen_ts || 0, cur.last_ts || 0)
+      // Archived or read on another device: the user has dealt with what is stored
+      // here. An archive mark for a chat already archived here changes nothing:
+      // a message counted as unread in the archive stays unread until it is read.
+      const before = store.getChat(account, id)
+      if ((info.archived === true && !before.archived) || info.unread === 0) {
+        patch.seen_ts = Math.max(before.seen_ts || 0, before.last_ts || 0)
       }
       if (info.markedUnread) patch.unread = Math.max(1, store.getChat(account, id).unread)
       if (info.lastTs) {
@@ -244,14 +264,13 @@ export function createHub(store) {
       const fresh = !p.fromMe && (!!live || late)
       const ageSec = Math.floor(Date.now() / 1000) - p.ts
 
-      let unarchived = false
-      if (fresh) {
-        patch.unread = chat.unread + 1
-        if (chat.archived) {
-          patch.archived = 0
-          unarchived = true
-        }
-      }
+      // A new message brings an archived chat back to the inbox, here and in
+      // WhatsApp (pushed below), so both show the same. A late message does it
+      // only when it is recent: an older one may be followed by an archive done
+      // on the phone, so the chat stays archived in both.
+      const unarchive = fresh && !!chat.archived && (!!live || ageSec < 600)
+      if (fresh) patch.unread = chat.unread + 1
+      if (unarchive) patch.archived = 0
       // Resposta enviada por mim (daqui ou do celular) zera o contador.
       if (p.fromMe && (live || (offline && newest))) {
         if (chat.unread) patch.unread = 0
@@ -265,11 +284,7 @@ export function createHub(store) {
       emit({ type: 'message', message: viewMessage(row), live: !!live || (fresh && ageSec < 6 * 3600) })
       chatChanged(account, chatId)
 
-      // Tell WhatsApp the chat left the archive. For a late message only when it
-      // is recent: an older one may be followed by an archive done on the phone.
-      if (unarchived && (live || ageSec < 600)) {
-        pushers.get(account)?.archive(chatId, false).catch(() => {})
-      }
+      if (unarchive) pushUnarchive(account, chatId)
       return fresh
     },
 
@@ -277,14 +292,30 @@ export function createHub(store) {
     async setArchived(account, chatId, archived) {
       const chat = store.getChat(account, chatId)
       if (!chat) return
+      // WhatsApp gets the change first, and the chat changes here only after
+      // WhatsApp took it. If WhatsApp cannot take it (the account is offline, or
+      // WhatsApp refused it), nothing changes here and the screen shows why.
+      try {
+        await pushers.get(account)?.archive(chatId, archived)
+      } catch (e) {
+        throw new Error(`${archived ? 'Not archived' : 'Not unarchived'}: ${e?.message || 'WhatsApp did not take the change.'}`)
+      }
       const patch = { archived: archived ? 1 : 0 }
       if (archived) {
-        patch.unread = 0
-        patch.seen_ts = Math.max(chat.seen_ts || 0, chat.last_ts || 0)
+        // Dealt with up to the newest message when the user archived. A message
+        // that arrived while WhatsApp was taking the change stays unread, and
+        // like any new message in an archived chat it brings the chat back.
+        // Each such message added 1 to the unread count (see ingest). That
+        // count is used as well as the times, because two messages can have
+        // the same second.
+        const cur = store.getChat(account, chatId)
+        patch.seen_ts = Math.max(cur.seen_ts || 0, chat.last_ts || 0)
+        patch.unread = Math.max(cur.unread - chat.unread, store.countIncomingAfter(account, chatId, patch.seen_ts), 0)
+        if (patch.unread > 0) patch.archived = 0
       }
       store.patchChat(account, chatId, patch)
       chatChanged(account, chatId)
-      await pushers.get(account)?.archive(chatId, archived).catch(() => {})
+      if (archived && !patch.archived) pushUnarchive(account, chatId)
     },
 
     async markRead(account, chatId) {
