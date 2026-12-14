@@ -15,7 +15,8 @@ The rule I care about most: archived chats stay out of sight. When a new message
 ## Features
 
 - **One inbox for two numbers.** Link each number with a QR code, like WhatsApp Web.
-- **Auto-unarchive.** A new message in an archived chat brings it back to the inbox. Archiving here also archives on the phone.
+- **Auto-unarchive.** A new message in an archived chat brings it back to the inbox, here and in WhatsApp. Archiving here also archives on the phone.
+- **Same archive as WhatsApp.** A chat is archived here exactly when it is archived in WhatsApp. If WhatsApp does not take the unarchive after a new message, the chat stays archived here too. Archiving here while the account is offline shows an error and changes nothing. At most every 12 hours, the app reads WhatsApp's archive marks again and corrects any chat that differs. A message that arrives over 10 minutes late (the app was offline) leaves its chat archived.
 - **Keyboard first.** `E` archives the open chat and opens the next one. `↑` and `↓` move between chats. `⌘K` finds any chat, archived or not.
 - **Messages.** Read and send text. Photos, videos, stickers, documents and voice messages play inside the app. Old media that WhatsApp no longer stores is requested again from your phone.
 - **Send photos and voice messages.** Pick, paste or drag a photo, with an optional caption. Record a voice message with the microphone button; the app converts the recording to OGG/Opus, the format WhatsApp uses for voice messages.

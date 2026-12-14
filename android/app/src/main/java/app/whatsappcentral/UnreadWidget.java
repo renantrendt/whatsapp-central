@@ -21,9 +21,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Widget 4x2 da tela inicial com duas abas: Inbox (conversas recentes, não lidas
+ * Widget da tela inicial com duas abas: Inbox (conversas recentes, não lidas
  * primeiro) e Notes (notas, a editada mais recentemente primeiro). Os dados vêm do
  * servidor que roda dentro do app (o mesmo da tela).
+ * This class is the 2x1 entry in the widget picker; UnreadWidget2x2 is the 2x2 entry.
  */
 public class UnreadWidget extends AppWidgetProvider {
     static final String ACTION_TAB = "app.whatsappcentral.WIDGET_TAB";
@@ -166,11 +167,9 @@ public class UnreadWidget extends AppWidgetProvider {
             for (int i = 0; i < chats.length(); i++) {
                 JSONObject ch = chats.getJSONObject(i);
                 // Mostra as conversas mais recentes da caixa de entrada, lidas ou não.
-                // Archived chats stay out, except one where you sent a message in the last
-                // 24 hours: sending does not take a chat out of WhatsApp's archive.
-                boolean sentRecently = ch.optBoolean("lastFromMe")
-                        && System.currentTimeMillis() / 1000 - ch.optLong("lastTs") < 24 * 3600;
-                if (ch.optBoolean("archived") && !sentRecently) continue;
+                // Archived chats stay out, as in WhatsApp. A new message from the
+                // other person takes a chat out of the archive (server/hub.js).
+                if (ch.optBoolean("archived")) continue;
                 Item it = new Item();
                 it.account = ch.getString("account");
                 it.own = own.getOrDefault(it.account, "");
@@ -208,7 +207,7 @@ public class UnreadWidget extends AppWidgetProvider {
     static void refresh(Context ctx) {
         Context app = ctx.getApplicationContext();
         AppWidgetManager mgr = AppWidgetManager.getInstance(app);
-        int[] ids = mgr.getAppWidgetIds(new ComponentName(app, UnreadWidget.class));
+        int[] ids = allWidgetIds(app, mgr);
         if (ids.length == 0) return;
         new Thread(() -> {
             for (int id : ids) {
@@ -217,6 +216,15 @@ public class UnreadWidget extends AppWidgetProvider {
             }
             mgr.notifyAppWidgetViewDataChanged(ids, R.id.list);
         }, "widget").start();
+    }
+
+    /** Every placed widget of both sizes: 2x1 (this class) and 2x2 (UnreadWidget2x2). */
+    private static int[] allWidgetIds(Context app, AppWidgetManager mgr) {
+        int[] small = mgr.getAppWidgetIds(new ComponentName(app, UnreadWidget.class));
+        int[] large = mgr.getAppWidgetIds(new ComponentName(app, UnreadWidget2x2.class));
+        int[] all = java.util.Arrays.copyOf(small, small.length + large.length);
+        System.arraycopy(large, 0, all, small.length, large.length);
+        return all;
     }
 
     @SuppressWarnings("deprecation")
