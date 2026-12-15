@@ -60,9 +60,9 @@ const KNOWN_TAGS = new Set([
 // The WhatsApp Web version sent when connecting. WhatsApp refuses a version it
 // considers too old (code 405, "client outdated"), so the version is read again
 // from web.whatsapp.com before each connection. A version read in the last 10
-// minutes is reused, so both accounts and quick reconnects share one read. When
-// the read fails (for example, while the network is down), the last version read
-// from WhatsApp is used, and the next connection tries the read again.
+// minutes is reused, so a reconnect soon after a read does not read it again.
+// When the read fails (for example, while the network is down), the last version
+// read from WhatsApp is used, and the next connection tries the read again.
 // When its read fails, Baileys answers with the version built into it. That one
 // is never kept: WhatsApp refuses it once it is old.
 export function versionSource(read = fetchLatestWaWebVersion, now = Date.now) {
@@ -310,6 +310,10 @@ export class WaAccount {
       await fs.mkdir(this.authDir, { recursive: true })
       const { state, saveCreds } = await useMultiFileAuthState(this.authDir)
       const version = await webVersion.get()
+      // Disconnected or stopped while the keys and the version were being read:
+      // no connection is opened. A Disconnect at that moment finds no connection
+      // to close, so without this check the connection would open afterwards.
+      if (this.stopped) return
 
       this.set({ status: 'connecting', error: null })
       const sock = makeWASocket({

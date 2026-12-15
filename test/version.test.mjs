@@ -46,12 +46,13 @@ function fake(answers) {
   }
 }
 
-// A failed read is never kept: no version is sent (so the connection fails, as
-// the network is down anyway), and the next connection reads again.
+// A failed read is never kept. With no version read yet, get() gives nothing, so
+// Baileys sends its built-in version on that attempt, and the next connection
+// reads again.
 {
   const f = fake([failed, good(CURRENT)])
   const v = versionSource(f.read, f.now)
-  ok((await v.get()) === undefined, 'failed first read: the built-in version is not used')
+  ok((await v.get()) === undefined, 'failed first read: no version is kept')
   ok(v.age() === null, 'failed first read: no age')
   ok(same(await v.get(), CURRENT), 'failed first read: the next connection reads again')
   ok(f.calls.length === 2, 'failed first read: two reads')
