@@ -302,10 +302,13 @@ export class WaAccount {
       this.pairPhone = phone || null
       this.pairCode = null
     }
+    // Called after a stop (for example, to switch between QR code and phone
+    // number), connect starts the account again. When a connect that began
+    // before the stop is still reading the keys and the version, that one goes on.
+    this.stopped = false
     if (this.sock || this.starting) return
     this.starting = true
     clearTimeout(this.timer)
-    this.stopped = false
     try {
       await fs.mkdir(this.authDir, { recursive: true })
       const { state, saveCreds } = await useMultiFileAuthState(this.authDir)
