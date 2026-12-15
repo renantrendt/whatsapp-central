@@ -57,20 +57,44 @@ const KNOWN_TAGS = new Set([
   'stream:error', 'call', 'presence', 'chatstate', 'status', 'xmlstreamend',
 ])
 
-// The WhatsApp Web version, fetched once every 6 hours instead of on every reconnect.
-let cachedVersion = null
-let cachedAt = 0
-async function webVersion() {
-  if (cachedVersion && Date.now() - cachedAt < 6 * 3600 * 1000) return cachedVersion
-  try {
-    const v = await fetchLatestWaWebVersion()
-    if (v?.version) {
-      cachedVersion = v.version
-      cachedAt = Date.now()
-    }
-  } catch {}
-  return cachedVersion || undefined
+// The WhatsApp Web version sent when connecting. WhatsApp refuses a version it
+// considers too old (code 405, "client outdated"), so the version is read again
+// from web.whatsapp.com before each connection. A version read in the last 10
+// minutes is reused, so both accounts and quick reconnects share one read. When
+// the read fails (for example, while the network is down), the last version read
+// from WhatsApp is used, and the next connection tries the read again.
+// When its read fails, Baileys answers with the version built into it. That one
+// is never kept: WhatsApp refuses it once it is old.
+export function versionSource(read = fetchLatestWaWebVersion, now = Date.now) {
+  let version = null
+  let readAt = 0
+  let refused = false
+  return {
+    async get() {
+      if (version && !refused && now() - readAt < 10 * 60 * 1000) return version
+      try {
+        // A time limit, so that a slow web.whatsapp.com does not hold up the connection.
+        const v = await read({ signal: AbortSignal.timeout(10000) })
+        if (v?.isLatest && Array.isArray(v.version)) {
+          version = v.version
+          readAt = now()
+          refused = false
+        }
+      } catch {}
+      return version || undefined
+    },
+    // Minutes since the version in use was read from WhatsApp; null when none was
+    // read, so Baileys' built-in version is sent.
+    age() {
+      return version ? Math.round((now() - readAt) / 60000) : null
+    },
+    // WhatsApp refused the version: the next connection reads it again.
+    forget() {
+      refused = true
+    },
+  }
 }
+const webVersion = versionSource()
 const logger = {
   level: process.env.WC_TRACE_MATCH ? 'trace' : 'silent',
   child() {
@@ -285,7 +309,7 @@ export class WaAccount {
     try {
       await fs.mkdir(this.authDir, { recursive: true })
       const { state, saveCreds } = await useMultiFileAuthState(this.authDir)
-      const version = await webVersion()
+      const version = await webVersion.get()
 
       this.set({ status: 'connecting', error: null })
       const sock = makeWASocket({
@@ -305,7 +329,7 @@ export class WaAccount {
         },
       })
       this.sock = sock
-      this.diag.log(this.id, 'conn', { s: 'connecting' })
+      this.diag.log(this.id, 'conn', { s: 'connecting', versionAge: webVersion.age() })
 
       sock.ws.on('frame', (frame) => this.onFrame(sock, frame))
       sock.ws.on('CB:status', (node) => this.ackStatus(sock, node))
@@ -463,6 +487,10 @@ export class WaAccount {
         ...(why?.attrs ? { class: why.attrs.class, type: why.attrs.type, id: why.attrs.id } : {}),
       })
       this.diag.flush()
+
+      // WhatsApp refused the version as too old ("client outdated"): the next
+      // connection reads the current version first.
+      if (code === 405) webVersion.forget()
 
       if (code === DisconnectReason.loggedOut) {
         await fs.rm(this.authDir, { recursive: true, force: true })
